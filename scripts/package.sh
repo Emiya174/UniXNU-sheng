@@ -283,6 +283,13 @@ if [ "$SKIP_EXTRACT" = 0 ] && [ -f "$DEVICE/scripts/extract-files.py" ]; then
   fi
 fi
 
+# Pre-extract stock firmware inputs and fingerprint TAs (keymint.mbn / fpcsheng.mbn)
+# before `unixnu release` runs build-boot-runtime.py -> stage-fingerprint-firmware.py (issue #387).
+if [ "$SKIP_EXTRACT" = 0 ] && [ -f "$DEVICE/scripts/download-sheng-firmware.py" ] && [ -f "$DEVICE/scripts/extract-sheng-firmware.py" ]; then
+  UNIXNU_DEVICE="$DEVICE" python3 "$DEVICE/scripts/download-sheng-firmware.py"
+  UNIXNU_DEVICE="$DEVICE" python3 "$DEVICE/scripts/extract-sheng-firmware.py" --delete-archive
+fi
+
 run_unixnu() {
   if [ -n "$DEFCONFIG_OVERRIDE" ]; then
     python3 - "$ROOT" "$DEVICE" "$DEFCONFIG_OVERRIDE" "$@" <<'PY'
