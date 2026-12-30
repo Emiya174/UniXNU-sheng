@@ -8,8 +8,6 @@ name: package
 # aks-data-identity=1) and default account unixnu/password when secrets are unset.
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       runner:
@@ -449,8 +447,9 @@ jobs:
         run: |
           if command -v gh >/dev/null 2>&1; then
             TAG="ci-${{ inputs.os || 'macos' }}-${{ steps.refs.outputs.effective_page }}-${RAM_LABEL}"
-            gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+            gh release delete "$TAG" --repo "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
             gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
               --prerelease \
               --title "UniXNU sheng ${{ inputs.os || 'macos' }} ${{ steps.refs.outputs.effective_page }} (${RAM_LABEL})" \
               --notes "Automated CI build from ${{ github.sha }}" \

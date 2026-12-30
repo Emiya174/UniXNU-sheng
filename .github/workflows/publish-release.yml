@@ -1,0 +1,47 @@
+name: publish-release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: download artifacts from package run 52786238215
+        uses: actions/download-artifact@v4
+        with:
+          run-id: "52786238215"
+          github-token: ${{ github.token }}
+          path: out
+
+      - name: publish prerelease assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          find out -maxdepth 4 -ls
+          TAG="ci-macos-16k-12gb"
+          gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag 2>/dev/null || true
+          FILES=()
+          for name in boot-12gb.img package.manifest.json data.dbr inputs.json; do
+            FOUND=$(find out -type f -name "$name" | head -n 1 || true)
+            if [ -z "$FOUND" ]; then
+              echo "error: required artifact file not found: $name" >&2
+              exit 1
+            fi
+            FILES+=("$FOUND")
+          done
+          gh release create "$TAG" \
+            --repo "$REPO" \
+            --prerelease \
+            --title "UniXNU sheng macos 16k (12gb)" \
+            --notes "Automated publish from package run 52786238215" \
+            "${FILES[@]}"
