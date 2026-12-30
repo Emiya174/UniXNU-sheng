@@ -239,6 +239,10 @@ jobs:
               curl -fsSL https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz | tar -xz -C "$BREW_BASE/bin" ipsw
               chmod +x "$BREW_BASE/bin/ipsw"
             fi
+            if ! command -v glslangValidator >/dev/null 2>&1; then
+              curl -fsSL https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz | tar -xz -C "$BREW_BASE" bin/glslang bin/glslangValidator
+              chmod +x "$BREW_BASE/bin/glslang" "$BREW_BASE/bin/glslangValidator"
+            fi
           else
             brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef zstd openssl@3 glslang
             brew install blacktop/tap/ipsw || brew install ipsw
@@ -248,6 +252,7 @@ jobs:
           BISON_PREFIX=$(brew --prefix bison)
           "$LLVM_PREFIX/bin/clang" --version
           "$LLD_PREFIX/bin/lld-link" --version
+          "$LLD_PREFIX/bin/ld.lld" --version
           RUSTUP_PREFIX=$(brew --prefix rustup 2>/dev/null || true)
           if [ -n "$RUSTUP_PREFIX" ] && [ -d "$RUSTUP_PREFIX/bin" ]; then
             export PATH="$RUSTUP_PREFIX/bin:$PATH"
@@ -286,7 +291,7 @@ jobs:
           # Fail fast, naming the tool, before building.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw unifdef zstd; do
+                   mformat mcopy ipsw unifdef zstd glslangValidator; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
