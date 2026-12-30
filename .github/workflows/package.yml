@@ -62,7 +62,7 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: package-${{ github.ref }}-${{ inputs.runner || 'macos-26-intel' }}-${{ inputs.os || 'macos' }}-${{ inputs.page_size || '16k' }}
@@ -428,3 +428,34 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/payload/payload.img
             ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
             ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+
+      - name: upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ inputs.os || 'macos' }}-${{ steps.refs.outputs.effective_page }}
+          retention-days: 1
+          if-no-files-found: ignore
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/logs/**
+            UniXNU/.cache/*.log
+
+      - name: publish prerelease assets for automated download
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+          RAM_LABEL: ${{ inputs.ram || '12gb' }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            TAG="ci-${{ inputs.os || 'macos' }}-${{ steps.refs.outputs.effective_page }}-${RAM_LABEL}"
+            gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+            gh release create "$TAG" \
+              --prerelease \
+              --title "UniXNU sheng ${{ inputs.os || 'macos' }} ${{ steps.refs.outputs.effective_page }} (${RAM_LABEL})" \
+              --notes "Automated CI build from ${{ github.sha }}" \
+              "$WORK_DIR"/boot/boot*.img \
+              "$WORK_DIR/package.manifest.json" \
+              "$WORK_DIR/runtime/data.dbr" \
+              "$WORK_DIR/runtime/inputs.json" || echo "::warning::gh release publish skipped; download from Actions artifacts"
+          fi
