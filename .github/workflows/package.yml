@@ -8,8 +8,15 @@ name: package
 # aks-data-identity=1) and default account unixnu/password when secrets are unset.
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
+      runner:
+        description: "GitHub-hosted macOS runner label"
+        type: choice
+        options: ["macos-26-intel", "macos-26"]
+        default: "macos-26-intel"
       os:
         description: "OS profile of the images"
         type: choice
@@ -24,7 +31,7 @@ on:
         description: "UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)"
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        default: "12gb"
       unixnu_ref:
         description: "UniXNU core ref (empty: pinned configs/companion-pins.toml commit on tags/main, or matching branch on feature branches)"
         type: string
@@ -58,12 +65,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
+  group: package-${{ github.ref }}-${{ inputs.runner || 'macos-26-intel' }}-${{ inputs.os || 'macos' }}-${{ inputs.page_size || '16k' }}
   cancel-in-progress: true
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -80,8 +87,8 @@ jobs:
           INPUT_NATIVEMETAL_REF: ${{ inputs.nativemetal_ref }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          OS_INPUT: ${{ inputs.os }}
-          PAGE_INPUT: ${{ inputs.page_size }}
+          OS_INPUT: ${{ inputs.os || 'macos' }}
+          PAGE_INPUT: ${{ inputs.page_size || '16k' }}
         run: |
           eval "$(python3 - device/configs/companion-pins.toml <<'PY'
           import re, shlex, sys
@@ -210,10 +217,20 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          if [ ! -e /opt/homebrew ] && [ -d /usr/local ]; then
+            sudo ln -s /usr/local /opt/homebrew || true
+          fi
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef zstd openssl@3 glslang
+          brew install blacktop/tap/ipsw || brew install ipsw
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
+          RUSTUP_PREFIX=$(brew --prefix rustup 2>/dev/null || true)
+          if [ -n "$RUSTUP_PREFIX" ] && [ -d "$RUSTUP_PREFIX/bin" ]; then
+            export PATH="$RUSTUP_PREFIX/bin:$PATH"
+            echo "$RUSTUP_PREFIX/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
             echo "$HOME/.cargo/bin"
@@ -282,10 +299,10 @@ jobs:
           PY
 
       - uses: actions/cache@v4
-        if: inputs.os == '27'
+        if: (inputs.os || 'macos') == '27'
         with:
           path: UniXNU/.cache/apple-auth-deps
-          key: apple-auth-deps-v0.1.3-mbedtls-3.6.2-${{ hashFiles('UniXNU/scripts/apple-auth-compat/anisetted/apple-auth-store-v1-md.patch') }}-${{ inputs.os }}
+          key: apple-auth-deps-v0.1.3-mbedtls-3.6.2-${{ hashFiles('UniXNU/scripts/apple-auth-compat/anisetted/apple-auth-store-v1-md.patch') }}-${{ inputs.os || 'macos' }}
 
       - uses: actions/cache/restore@v4
         id: data-cache
@@ -294,17 +311,17 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os || 'macos' }}-${{ steps.refs.outputs.effective_page }}
 
       - name: prepare preserved Data seed
         if: steps.refs.outputs.uses_seed == 'true'
         env:
-          INIT_DATA: ${{ inputs.init_data }}
+          INIT_DATA: ${{ (github.event_name != 'workflow_dispatch' || inputs.init_data) && 'true' || 'false' }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
           python3 - <<'PY'
           import hashlib, json, os, pathlib, urllib.request
-          inputs = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text()).get('inputs', {})
+          inputs = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text()).get('inputs') or {}
           path = pathlib.Path(os.environ['WORK_DIR']) / 'runtime/data.dbr'
           url = (inputs.get('data_seed_url') or '').strip()
           digest = (inputs.get('data_seed_sha256') or '').strip().lower()
@@ -331,10 +348,10 @@ jobs:
           UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
           UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
           GITHUB_TOKEN: ${{ github.token }}
-          INIT_DATA: ${{ inputs.init_data }}
-          OS_PROFILE: ${{ inputs.os }}
+          INIT_DATA: ${{ (github.event_name != 'workflow_dispatch' || inputs.init_data) && 'true' || 'false' }}
+          OS_PROFILE: ${{ inputs.os || 'macos' }}
           PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
-          RAM_TARGET: ${{ inputs.ram }}
+          RAM_TARGET: ${{ inputs.ram || '12gb' }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
         run: |
           if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
@@ -360,13 +377,13 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os || 'macos' }}-${{ steps.refs.outputs.effective_page }}
 
       - name: installation seed backup
         if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
         uses: actions/upload-artifact@v4
         with:
-          name: installation-seed-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          name: installation-seed-${{ inputs.os || 'macos' }}-${{ steps.refs.outputs.effective_page }}
           retention-days: 1
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
@@ -375,7 +392,7 @@ jobs:
       - name: images
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
+          name: images-${{ inputs.os || 'macos' }}-${{ steps.refs.outputs.effective_page }}${{ (inputs.ram || '12gb') == 'all' && '' || format('-{0}', inputs.ram || '12gb') }}
           retention-days: 1
           if-no-files-found: error
           path: |
