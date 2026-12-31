@@ -47,6 +47,7 @@ jobs:
           import os
           import pathlib
           import plistlib
+          import re
           import shutil
           import struct
           import subprocess
@@ -254,6 +255,28 @@ jobs:
               subprocess.run(['mcopy', '-Q', '-i', str(patched_payload_path), str(patched_addon_path), ADDON_FAT_PATH], env=env, check=True)
               subprocess.run(['mcopy', '-i', str(patched_payload_path), ADDON_FAT_PATH, str(verify_addon_path)], env=env, check=True)
               assert verify_addon_path.read_bytes() == patched_addon_bytes, 'gpuaddon read-back mismatch'
+
+              TOML_FAT_PATH = '::/EFI/UniXNU/unixnu.toml'
+              orig_toml_path = work / 'orig_unixnu.toml'
+              patched_toml_path = work / 'patched_unixnu.toml'
+              verify_toml_path = work / 'verify_unixnu.toml'
+              subprocess.run(['mcopy', '-i', str(patched_payload_path), TOML_FAT_PATH, str(orig_toml_path)], env=env, check=True)
+              toml_text = orig_toml_path.read_text(encoding='utf-8')
+              assert 'aks-keybag=0' in toml_text, f'aks-keybag=0 not found in unixnu.toml:\n{toml_text}'
+              if 'aks-screen-lock=' not in toml_text:
+                  toml_text = toml_text.replace('aks-keybag=0', 'aks-keybag=0 aks-screen-lock=0')
+              arg_lines = re.findall(r'^args = "(.*)"$', toml_text, flags=re.M)
+              assert len(arg_lines) >= 1, 'no args = "..." lines found in unixnu.toml'
+              for aline in arg_lines:
+                  assert 'aks-screen-lock=0' in aline, aline
+                  assert len(aline.encode('utf-8')) <= 1000, f'kernel args exceeded 1000 bytes: {len(aline)}'
+              print(f'Patched unixnu.toml ({len(arg_lines)} entries, args len={len(arg_lines[0])} bytes)')
+              patched_toml_bytes = toml_text.encode('utf-8')
+              patched_toml_path.write_bytes(patched_toml_bytes)
+              subprocess.run(['mdel', '-i', str(patched_payload_path), TOML_FAT_PATH], env=env, check=True)
+              subprocess.run(['mcopy', '-Q', '-i', str(patched_payload_path), str(patched_toml_path), TOML_FAT_PATH], env=env, check=True)
+              subprocess.run(['mcopy', '-i', str(patched_payload_path), TOML_FAT_PATH, str(verify_toml_path)], env=env, check=True)
+              assert verify_toml_path.read_bytes() == patched_toml_bytes, 'unixnu.toml read-back mismatch'
               assert patched_payload_path.stat().st_size == fsize, 'payload size changed'
 
               orig_payload = orig_payload_path.read_bytes()
