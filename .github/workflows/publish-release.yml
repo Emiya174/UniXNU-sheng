@@ -10,38 +10,306 @@ permissions:
   contents: write
 
 jobs:
-  publish:
+  patch-autologin:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: download artifacts from package run 52786238215
-        uses: actions/download-artifact@v4
-        with:
-          run-id: "52786238215"
-          github-token: ${{ github.token }}
-          path: out
-
-      - name: publish prerelease assets
+      - name: download base boot-12gb.img from release
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          find out -maxdepth 4 -ls
-          TAG="ci-macos-16k-12gb"
-          gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag 2>/dev/null || true
-          FILES=()
-          for name in boot-12gb.img package.manifest.json data.dbr inputs.json; do
-            FOUND=$(find out -type f -name "$name" | head -n 1 || true)
-            if [ -z "$FOUND" ]; then
-              echo "error: required artifact file not found: $name" >&2
-              exit 1
-            fi
-            FILES+=("$FOUND")
+          mkdir -p base
+          gh release download "ci-macos-16k-12gb" --repo "$REPO" -p "boot-12gb.img" -D base
+          echo "a9b3719dd0d85240c53cb5ac6ddc58485096921c70c6392fbe77a11182ce54cc  base/boot-12gb.img" | sha256sum -c -
+
+      - name: install mtools and build TianoCompress
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y mtools uuid-dev build-essential git
+          git clone --branch release/202608 --depth 1 --filter=blob:none --sparse https://github.com/microsoft/mu_basecore.git mu_basecore
+          git -C mu_basecore sparse-checkout set BaseTools MdePkg/Include
+          mkdir -p mu_basecore/BaseTools/Source/C/bin mu_basecore/BaseTools/Source/C/libs
+          if ! (make -C mu_basecore/BaseTools/Source/C/Common -j"$(nproc)" && make -C mu_basecore/BaseTools/Source/C/TianoCompress -j"$(nproc)"); then
+            git -C mu_basecore submodule update --init --depth 1 BaseTools/Source/C/BrotliCompress/brotli
+            make -C mu_basecore/BaseTools/Source/C -j"$(nproc)"
+          fi
+          test -x mu_basecore/BaseTools/Source/C/bin/TianoCompress
+
+      - name: patch kernel.macho.gpuaddon and repack boot-12gb-autologin.img
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import gzip
+          import hashlib
+          import os
+          import pathlib
+          import plistlib
+          import shutil
+          import struct
+          import subprocess
+          import tempfile
+          import zlib
+
+          TIANO = pathlib.Path('mu_basecore/BaseTools/Source/C/bin/TianoCompress').resolve()
+          BASE_BOOT = pathlib.Path('base/boot-12gb.img')
+          OUT_BOOT = pathlib.Path('boot-12gb-autologin.img')
+          OUT_SHA = pathlib.Path('boot-12gb-autologin.img.sha256')
+          ADDON_FAT_PATH = '::/EFI/UniXNU/Payloads/kernel.macho.gpuaddon'
+          UNXN_HEADER = struct.Struct('<8sQII')
+          UNXN_ENTRY = struct.Struct('<II')
+          PAGE = 4096
+
+          INSTALL_SH = '''#!/bin/sh
+          user='unixnu'
+          /usr/bin/id "$user" >/dev/null 2>&1 || exit 0
+          uid=$(/usr/bin/id -u "$user")
+          base='/Library/Application Support/UniXNU/AutoLogin'
+          changed=0
+          if [ -f "$base/kcpassword" ] && ! /usr/bin/cmp -s "$base/kcpassword" /private/etc/kcpassword 2>/dev/null; then
+              /usr/bin/install -o root -g wheel -m 600 "$base/kcpassword" /private/etc/kcpassword
+              changed=1
+          fi
+          /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow DisableAutoLoginClient 2>/dev/null || :
+          cur=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || :)
+          if [ "$cur" != "$user" ]; then
+              /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string "$user"
+              changed=1
+          fi
+          lck=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>/dev/null || :)
+          if [ "$lck" != "0" ]; then
+              /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked -bool false
+              changed=1
+          fi
+          /bin/chmod 644 /Library/Preferences/com.apple.loginwindow.plist 2>/dev/null || :
+          if [ "$changed" = "1" ]; then
+              /usr/bin/killall -TERM loginwindow 2>/dev/null || :
+          fi
+          i=0
+          while [ "$i" -lt 20 ]; do
+              [ "$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null)" = "$user" ] && break
+              /bin/sleep 1
+              i=$((i + 1))
           done
-          gh release create "$TAG" \
-            --repo "$REPO" \
-            --prerelease \
-            --title "UniXNU sheng macos 16k (12gb)" \
-            --notes "Automated publish from package run 52786238215" \
-            "${FILES[@]}"
+          if [ "$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null)" != "$user" ]; then
+              /usr/bin/killall -TERM loginwindow 2>/dev/null || :
+              i=0
+              while [ "$i" -lt 35 ]; do
+                  [ "$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null)" = "$user" ] && break
+                  /bin/sleep 1
+                  i=$((i + 1))
+              done
+          fi
+          if [ "$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null)" = "$user" ]; then
+              /usr/bin/sudo -H -u "$user" /usr/bin/defaults write com.apple.screensaver askForPassword -int 0 2>/dev/null || :
+              /usr/bin/sudo -H -u "$user" /usr/bin/defaults write com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
+              /usr/bin/sudo -H -u "$user" /usr/bin/defaults -currentHost write com.apple.screensaver askForPassword -int 0 2>/dev/null || :
+              /usr/bin/sudo -H -u "$user" /usr/bin/defaults -currentHost write com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
+              /bin/sleep 4
+              for attempt in 1 2; do
+                  if /usr/bin/pgrep -u "$uid" -f "AssistiveControl|KeyboardViewer" >/dev/null 2>&1; then
+                      break
+                  fi
+                  /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" /usr/bin/open -b com.apple.AssistiveControl 2>/dev/null || \\
+                  /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" /usr/bin/open "/System/Library/Input Methods/AssistiveControl.app" 2>/dev/null || \\
+                  /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" /usr/bin/open "/System/Library/Input Methods/KeyboardViewer.app" 2>/dev/null || :
+                  /bin/sleep 5
+              done
+          fi
+          exit 0
+          '''
+
+          def pad8(b):
+              return b + bytes(-len(b) % 8)
+
+          def read_addon(data):
+              assert data[:8] == b'NGPUADD2', f'unexpected addon magic: {data[:8]!r}'
+              count = struct.unpack_from('<I', data, 8)[0]
+              at, files = 24, []
+              for _ in range(count):
+                  plen, mode, size, packed = struct.unpack_from('<IIQQ', data, at)
+                  at += 24
+                  name = data[at:at + plen - 1].decode('utf-8')
+                  at += (plen + 7) & ~7
+                  body = zlib.decompress(data[at:at + packed])
+                  assert len(body) == size, f'size mismatch for {name}'
+                  at += (packed + 7) & ~7
+                  files.append((name, mode, body))
+              return files
+
+          def write_addon(files):
+              out = bytearray()
+              for name, mode, body in files:
+                  raw = name.encode('utf-8') + b'\x00'
+                  assert len(raw) <= 160, name
+                  packed = zlib.compress(body, 9)
+                  out += struct.pack('<IIQQ', len(raw), mode, len(body), len(packed)) + pad8(raw) + pad8(packed)
+              return b'NGPUADD2' + struct.pack('<IIQ', len(files), 0, 24 + len(out)) + bytes(out)
+
+          def tiano_decompress(blob, work):
+              inp = work / 'chunk.comp'
+              out = work / 'chunk.raw'
+              inp.write_bytes(blob)
+              subprocess.run([str(TIANO), '-d', '--uefi', '-q', '-o', str(out), str(inp)], check=True)
+              return out.read_bytes()
+
+          def tiano_compress(blob, work):
+              inp = work / 'chunk.raw'
+              out = work / 'chunk.comp'
+              inp.write_bytes(blob)
+              subprocess.run([str(TIANO), '-e', '--uefi', '-q', '-o', str(out), str(inp)], check=True)
+              return out.read_bytes()
+
+          orig_boot = BASE_BOOT.read_bytes()
+          assert orig_boot[:8] == b'ANDROID!', 'boot image magic missing'
+          orig_ksz, orig_rsz, orig_osv, orig_hsz = struct.unpack_from('<4I', orig_boot, 8)
+          ver, sig_sz = struct.unpack_from('<2I', orig_boot, 40)
+          assert ver == 4, f'expected header_version 4, got {ver}'
+          assert orig_rsz == 0, f'expected ramdisk_size 0, got {orig_rsz}'
+          kstart = PAGE * max(1, -(-orig_hsz // PAGE))
+          assert kstart == 4096, f'unexpected kstart {kstart}'
+          orig_kend_aligned = kstart + PAGE * (-(-orig_ksz // PAGE))
+          tail = orig_boot[orig_kend_aligned:]
+          assert tail == bytes(len(tail)), f'unexpected non-zero tail ({len(tail)} bytes)'
+
+          dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          orig_combined = dec.decompress(orig_boot[kstart:kstart + orig_ksz])
+          assert dec.eof, 'gzip stream did not reach EOF'
+          dtb = dec.unused_data
+          assert dtb[:4] == b'\xd0\x0d\xfe\xed', f'unexpected dtb magic: {dtb[:4].hex()}'
+
+          uoff = orig_combined.rfind(b'UNXNFAT1')
+          assert uoff == 0x300150, f'unexpected UNXNFAT1 offset: {hex(uoff)}'
+          assert orig_combined[56:60] == b'ARM\x64', 'ARM64 magic missing'
+          shim_plus_fd = orig_combined[:uoff]
+          orig_unxn = orig_combined[uoff:]
+
+          magic, fsize, chunk_sz, count = UNXN_HEADER.unpack_from(orig_unxn, 0)
+          assert magic == b'UNXNFAT1', magic
+          assert chunk_sz == 1048576, chunk_sz
+          assert count == (fsize + chunk_sz - 1) // chunk_sz, (fsize, chunk_sz, count)
+          orig_table = [UNXN_ENTRY.unpack_from(orig_unxn, UNXN_HEADER.size + i * UNXN_ENTRY.size) for i in range(count)]
+          print(f'Unpacked boot-12gb.img: combined={len(orig_combined)}, dtb={len(dtb)}, fat={fsize}, chunks={count}')
+
+          with tempfile.TemporaryDirectory(prefix='autologin-') as tmpdir:
+              work = pathlib.Path(tmpdir)
+              orig_payload_path = work / 'orig_payload.img'
+              patched_payload_path = work / 'patched_payload.img'
+
+              memo = {}
+              with orig_payload_path.open('wb') as out_f:
+                  for i, (off, length) in enumerate(orig_table):
+                      comp = orig_unxn[off:off + length]
+                      if comp in memo:
+                          raw = memo[comp]
+                      else:
+                          raw = tiano_decompress(comp, work)
+                          memo[comp] = raw
+                      expected_len = min(chunk_sz, fsize - i * chunk_sz)
+                      assert len(raw) == expected_len, f'chunk {i} len {len(raw)} != {expected_len}'
+                      out_f.write(raw)
+              assert orig_payload_path.stat().st_size == fsize
+              print(f'Decoded payload.img ({fsize} bytes, {len(memo)} unique compressed chunks)')
+
+              shutil.copyfile(orig_payload_path, patched_payload_path)
+              env = dict(os.environ, MTOOLS_SKIP_CHECK='1')
+              orig_addon_path = work / 'orig_gpuaddon.bin'
+              patched_addon_path = work / 'patched_gpuaddon.bin'
+              verify_addon_path = work / 'verify_gpuaddon.bin'
+
+              subprocess.run(['mcopy', '-i', str(patched_payload_path), ADDON_FAT_PATH, str(orig_addon_path)], env=env, check=True)
+              files = read_addon(orig_addon_path.read_bytes())
+              print(f'Read original gpuaddon: {len(files)} files')
+
+              key = bytes.fromhex('7d895223d2bcddeaa3b91f')
+              raw_pw = b'password\x00'
+              raw_pw += bytes(-len(raw_pw) % 12)
+              kc_bytes = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw_pw))
+              assert len(kc_bytes) == 12
+
+              job = {
+                  'Label': 'org.unixnu.autologin',
+                  'RunAtLoad': True,
+                  'ProgramArguments': ['/bin/sh', '/Library/Application Support/UniXNU/AutoLogin/install.sh'],
+                  'StandardOutPath': '/private/var/log/unixnu-autologin.log',
+                  'StandardErrorPath': '/private/var/log/unixnu-autologin.log',
+              }
+              plist_bytes = plistlib.dumps(job, fmt=plistlib.FMT_XML)
+              additions = [
+                  ('Library/Application Support/UniXNU/AutoLogin/kcpassword', 0o600, kc_bytes),
+                  ('Library/Application Support/UniXNU/AutoLogin/install.sh', 0o700, INSTALL_SH.encode('utf-8')),
+                  ('Library/LaunchDaemons/org.unixnu.autologin.plist', 0o644, plist_bytes),
+              ]
+              add_names = {name for name, _, _ in additions}
+              files = [entry for entry in files if entry[0] not in add_names] + additions
+              patched_addon_bytes = write_addon(files)
+              roundtrip = read_addon(patched_addon_bytes)
+              assert [e[0] for e in roundtrip] == [e[0] for e in files]
+              patched_addon_path.write_bytes(patched_addon_bytes)
+              print(f'Patched gpuaddon: {len(files)} files, {len(patched_addon_bytes)} bytes')
+
+              subprocess.run(['mdel', '-i', str(patched_payload_path), ADDON_FAT_PATH], env=env, check=True)
+              subprocess.run(['mcopy', '-Q', '-i', str(patched_payload_path), str(patched_addon_path), ADDON_FAT_PATH], env=env, check=True)
+              subprocess.run(['mcopy', '-i', str(patched_payload_path), ADDON_FAT_PATH, str(verify_addon_path)], env=env, check=True)
+              assert verify_addon_path.read_bytes() == patched_addon_bytes, 'gpuaddon read-back mismatch'
+              assert patched_payload_path.stat().st_size == fsize, 'payload size changed'
+
+              orig_payload = orig_payload_path.read_bytes()
+              patched_payload = patched_payload_path.read_bytes()
+              buf = bytearray(UNXN_HEADER.pack(b'UNXNFAT1', fsize, chunk_sz, count) + bytes(UNXN_ENTRY.size * count))
+              new_entries = []
+              changed_chunks = 0
+              for i in range(count):
+                  s = i * chunk_sz
+                  e = min(s + chunk_sz, fsize)
+                  och = orig_payload[s:e]
+                  nch = patched_payload[s:e]
+                  if och == nch:
+                      off, length = orig_table[i]
+                      comp = orig_unxn[off:off + length]
+                  else:
+                      changed_chunks += 1
+                      comp = tiano_compress(nch, work)
+                      dec_check = tiano_decompress(comp, work)
+                      assert dec_check == nch, f'TianoCompress round-trip failed for chunk {i}'
+                  new_entries.append((len(buf), len(comp)))
+                  buf.extend(comp)
+                  buf.extend(bytes(-len(buf) % 8))
+              for i, (off, length) in enumerate(new_entries):
+                  UNXN_ENTRY.pack_into(buf, UNXN_HEADER.size + i * UNXN_ENTRY.size, off, length)
+              print(f'Re-encoded UNXNFAT1: {changed_chunks} changed chunks of {count}, size={len(buf)}')
+
+          unxn_pad = (-len(buf)) & 0xfff
+          new_combined = bytearray(shim_plus_fd + bytes(buf) + (b'\x00' * unxn_pad))
+          assert new_combined[56:60] == b'ARM\x64', 'ARM64 magic missing in new_combined'
+          struct.pack_into('<Q', new_combined, 0x10, len(new_combined))
+          new_kernel = gzip.compress(bytes(new_combined), mtime=0) + dtb
+          hdr = bytearray(orig_boot[:kstart])
+          struct.pack_into('<I', hdr, 8, len(new_kernel))
+          kpad = (-len(new_kernel)) & (PAGE - 1)
+          new_boot = bytes(hdr) + new_kernel + (b'\x00' * kpad) + tail
+
+          assert len(new_boot) % PAGE == 0, len(new_boot)
+          assert 60_000_000 < len(new_boot) <= 201_326_592, len(new_boot)
+
+          vdec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          assert vdec.decompress(new_boot[kstart:kstart + len(new_kernel)]) == bytes(new_combined)
+          assert vdec.eof and vdec.unused_data == dtb
+
+          OUT_BOOT.write_bytes(new_boot)
+          sha = hashlib.sha256(new_boot).hexdigest()
+          OUT_SHA.write_text(f'{sha}  {OUT_BOOT.name}\n', encoding='utf-8')
+          print(f'Wrote {OUT_BOOT.name}: {len(new_boot)} bytes, sha256={sha}')
+          PY
+
+      - name: upload patched boot image to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release upload "ci-macos-16k-12gb" --repo "$REPO" --clobber \
+            boot-12gb-autologin.img \
+            boot-12gb-autologin.img.sha256
